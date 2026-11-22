@@ -1,5 +1,6 @@
 import argparse
 from sklearn.metrics import roc_auc_score, average_precision_score
+from sklearn.manifold import TSNE
 import torch
 import torch.nn.functional as F
 import torchvision.transforms as transforms
@@ -27,7 +28,210 @@ import os
 
 # 设置中文字体支持
 plt.rcParams["font.family"] = ["SimHei", "WenQuanYi Micro Hei", "Heiti TC"]
-plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示问题
+plt.rcParams['axes.unicode_minus'] = False
+
+# ===================== Hook 提取特征 =====================
+def get_feature_by_hook(model, x):
+    feat = None
+    def hook(module, input, output):
+        nonlocal feat
+        feat = output.detach()
+    handle = model.layer4.register_forward_hook(hook)
+    logits, score = get_scores_fn(model, x)
+    handle.remove()
+    # 全局平均池化 + flatten，得到fc输入特征
+    feat = F.adaptive_avg_pool2d(feat, (1, 1))
+    feat = torch.flatten(feat, 1)
+    return logits, score, feat
+# ==========================================================
+
+# ===================== t-SNE绘图函数（ID合并为亮红色，OOD亮蓝色，二分类展示） =====================
+# ====================== t-SNE 绘图函数：Head / Tail / OOD，使用全部样本 ======================
+# def plot_tsne(feats, tsne_labels, save_dir, dout_name):
+#     """
+#     原始标签编码：0=Many, 1=Medium, 2=Few, 3=OOD
+#     合并规则：
+#         Head = Many(0) + Medium(1)
+#         Tail = Few(2)
+#         OOD 保持 3
+#     配色：
+#         Head = 亮红色
+#         Tail = 亮橙色
+#         OOD  = 亮蓝色
+#     ✅ 直接使用全部样本，不采样、不限制数量，展示真实分布
+#     """
+#     if len(feats) < 10:
+#         print(f"样本过少，跳过 {dout_name} t-SNE")
+#         return
+#
+#     # 分组 mask
+#     head_mask = np.logical_or(tsne_labels == 0, tsne_labels == 1)
+#     tail_mask = tsne_labels == 2
+#     ood_mask = tsne_labels == 3
+#
+#     feats_head = feats[head_mask]
+#     feats_tail = feats[tail_mask]
+#     feats_ood = feats[ood_mask]
+#
+#     n_head = len(feats_head)
+#     n_tail = len(feats_tail)
+#     n_ood = len(feats_ood)
+#     print(f"[t-SNE {dout_name}] Head:{n_head}, Tail:{n_tail}, OOD:{n_ood}，使用全部样本绘图")
+#
+#     # 拼接特征并生成新标签：0=Head, 1=Tail, 2=OOD
+#     feats_all = np.concatenate([
+#         feats_head,
+#         feats_tail,
+#         feats_ood
+#     ], axis=0)
+#
+#     lab_all = np.concatenate([
+#         np.zeros(len(feats_head), dtype=int),
+#         np.ones(len(feats_tail), dtype=int),
+#         np.full(len(feats_ood), 2, dtype=int)
+#     ])
+#
+#     # perplexity自适应，不能大于样本总数-1
+#     total = len(feats_all)
+#     perplexity = min(30, total - 1)
+#
+#     # t-SNE 降维
+#     tsne = TSNE(n_components=2, perplexity=perplexity, n_iter=1000, random_state=42)
+#     feats_2d = tsne.fit_transform(feats_all)
+#
+#     # 高亮配色：Head 红 / Tail 橙 / OOD 蓝
+#     color_map = {
+#         0: "#E63946",  # Head: 亮红
+#         1: "#FF8C1A",  # Tail: 亮橙
+#         2: "#1E90FF"   # OOD: 亮蓝
+#     }
+#
+#     label_name = {
+#         0: "Head",
+#         1: "Tail",
+#         2: "OOD"
+#     }
+#
+#     plt.figure(figsize=(6, 6))
+#     for lab in np.unique(lab_all):
+#         mask = lab_all == lab
+#         plt.scatter(
+#             feats_2d[mask, 0],
+#             feats_2d[mask, 1],
+#             c=color_map[lab],
+#             label=label_name[lab],
+#             s=10,
+#             alpha=0.85,
+#             edgecolors="white",
+#             linewidths=0.25
+#         )
+#
+#     plt.legend(loc="upper right", frameon=True, fontsize=10)
+#     plt.axis("off")
+#     plt.tight_layout()
+#
+#     save_path = os.path.join(save_dir, f"tsne_{dout_name}.png")
+#     plt.savefig(save_path, dpi=300, bbox_inches="tight")
+#     plt.close()
+#
+#     print(f"t-SNE图保存(Head红 / Tail橙 / OOD蓝)，全部样本：{save_path}")
+# ====================== t-SNE 绘图函数：Head / Tail / OOD，全部样本，层级 Head > Tail > OOD ======================
+# ====================== t-SNE 绘图函数：Head / Tail / OOD，全部样本，层级 Head > OOD > Tail ======================
+# ====================== t-SNE 绘图函数：Head / Tail / OOD，全部样本，层级 OOD > Head > Tail ======================
+def plot_tsne(feats, tsne_labels, save_dir, dout_name):
+    """
+    原始标签编码：0=Many, 1=Medium, 2=Few, 3=OOD
+    合并规则：
+        Head = Many(0) + Medium(1)
+        Tail = Few(2)
+        OOD 保持 3
+    配色：
+        Head = 亮红色
+        Tail = 亮橙色
+        OOD  = 亮蓝色
+    ✅ 直接使用全部样本，不采样、不限制数量
+    ✅ zorder层级：OOD(蓝) > Head(红) > Tail(橙)
+    """
+    if len(feats) < 10:
+        print(f"样本过少，跳过 {dout_name} t-SNE")
+        return
+
+    # 分组 mask
+    head_mask = np.logical_or(tsne_labels == 0, tsne_labels == 1)
+    tail_mask = tsne_labels == 2
+    ood_mask = tsne_labels == 3
+
+    feats_head = feats[head_mask]
+    feats_tail = feats[tail_mask]
+    feats_ood = feats[ood_mask]
+
+    n_head = len(feats_head)
+    n_tail = len(feats_tail)
+    n_ood = len(feats_ood)
+    print(f"[t-SNE {dout_name}] Head:{n_head}, Tail:{n_tail}, OOD:{n_ood}，使用全部样本绘图")
+
+    # 拼接特征并生成新标签：0=Head, 1=Tail, 2=OOD
+    feats_all = np.concatenate([
+        feats_head,
+        feats_tail,
+        feats_ood
+    ], axis=0)
+
+    lab_all = np.concatenate([
+        np.zeros(len(feats_head), dtype=int),
+        np.ones(len(feats_tail), dtype=int),
+        np.full(len(feats_ood), 2, dtype=int)
+    ])
+
+    # perplexity自适应，不能大于样本总数-1
+    total = len(feats_all)
+    perplexity = min(30, total - 1)
+
+    # t-SNE 降维
+    tsne = TSNE(n_components=2, perplexity=perplexity, n_iter=1000, random_state=42)
+    feats_2d = tsne.fit_transform(feats_all)
+
+    # 高亮配色 + zorder：OOD最高，Head中间，Tail底层
+    color_map = {
+        0: "#E63946",  # Head: 亮红
+        1: "#FF8C1A",  # Tail: 亮橙
+        2: "#1E90FF"   # OOD: 亮蓝
+    }
+    z_map = {
+        2: 3,   # OOD 最上层
+        0: 2,   # Head 中间层
+        1: 1    # Tail 最底层
+    }
+    label_name = {
+        0: "Head",
+        1: "Tail",
+        2: "OOD"
+    }
+
+    plt.figure(figsize=(6, 6))
+    for lab in np.unique(lab_all):
+        mask = lab_all == lab
+        plt.scatter(
+            feats_2d[mask, 0],
+            feats_2d[mask, 1],
+            c=color_map[lab],
+            label=label_name[lab],
+            s=10,
+            alpha=0.85,
+            edgecolors="white",
+            linewidths=0.25,
+            zorder=z_map[lab]
+        )
+
+    plt.legend(loc="upper right", frameon=True, fontsize=10)
+    plt.axis("off")
+    plt.tight_layout()
+
+    save_path = os.path.join(save_dir, f"tsne_{dout_name}.png")
+    plt.savefig(save_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"t-SNE图保存(OOD蓝顶层 > Head红 > Tail橙底层)，全部样本：{save_path}")
 
 
 # 递归函数，对神经网络模型中的所有卷积层应用谱归一化
@@ -38,7 +242,6 @@ def apply_spectral_norm_to_conv(module):
         module.add_module(child_name, apply_spectral_norm_to_conv(child_module))
     return module
 
-
 # 高精度累积和计算函数
 def stable_cumsum(arr, rtol=1e-05, atol=1e-08):
     out = np.cumsum(arr, dtype=np.float64)
@@ -46,7 +249,6 @@ def stable_cumsum(arr, rtol=1e-05, atol=1e-08):
     if not np.allclose(out[-1], expected, rtol=rtol, atol=atol):
         raise RuntimeError('cumsum was found to be unstable: ' 'its last element does not correspond to sum')
     return out
-
 
 # 计算给定召回率下的FPR
 def fpr_and_fdr_at_recall(y_true, y_score, recall_level=0.95, pos_label=None):
@@ -76,7 +278,6 @@ def fpr_and_fdr_at_recall(y_true, y_score, recall_level=0.95, pos_label=None):
     cutoff = np.argmin(np.abs(recall - recall_level))
     return fps[cutoff] / (np.sum(np.logical_not(y_true)))
 
-
 # 获取OOD检测指标（只保留需要的7个指标）
 def get_measures(_pos, _neg, recall_level=0.95):
     pos = np.array(_pos[:]).reshape((-1, 1))  # OOD样本
@@ -97,7 +298,6 @@ def get_measures(_pos, _neg, recall_level=0.95):
     fpr95 = fpr_and_fdr_at_recall(labels, examples, recall_level)
 
     return auroc, aupr, fpr95
-
 
 def plot_ood_distribution(tail_scores, ood_scores, save_dir=None, score_name="Energy Score", dout_name=""):
     # 确保输入是NumPy数组
@@ -146,11 +346,6 @@ def plot_ood_distribution(tail_scores, ood_scores, save_dir=None, score_name="En
     plt.ylim(bottom=0, top=max_count * 1.1)
 
     # 添加图例和网格
-    plt.legend()
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-
-    # 固定图例在右上角！
     plt.legend(loc="upper right")
     plt.grid(alpha=0.3)
     plt.tight_layout()
@@ -164,9 +359,8 @@ def plot_ood_distribution(tail_scores, ood_scores, save_dir=None, score_name="En
 
     plt.close()
 
-
-# 修改：只返回需要的7个指标
-def val_cifar(ood_loader, dout_name, log_file=None):
+# val_cifar：收集特征、标签
+def val_cifar(ood_loader, dout_name, log_file=None, save_dir=None, img_num_per_cls=None):
     model.eval()
     test_acc_meter = AverageMeter()
     score_list = []
@@ -174,10 +368,15 @@ def val_cifar(ood_loader, dout_name, log_file=None):
     pred_list = []
     tail_scores = []  # 收集尾类样本的分数
 
+    feat_bank = []
+    tsne_label_bank = []
+    many_th = np.percentile(img_num_per_cls, 66)
+    few_th = np.percentile(img_num_per_cls, 33)
+
     with torch.no_grad():
         for images, targets in test_loader:
             images, targets = images.cuda(), targets.cuda()
-            logits, scores = get_scores_fn(model, images)
+            logits, scores, feat = get_feature_by_hook(model, images)
             probs = F.softmax(logits, dim=1)
             pred = logits.data.max(1)[1]
             acc = pred.eq(targets.data).float().mean()
@@ -191,9 +390,17 @@ def val_cifar(ood_loader, dout_name, log_file=None):
             # 筛选尾类样本（样本数最少的33%为尾类）
             targets_np = targets.cpu().numpy()
             scores_np = scores.detach().cpu().numpy()
+            feat_np = feat.detach().cpu().numpy()
             for idx, label in enumerate(targets_np):
-                if img_num_per_cls[label] <= np.percentile(img_num_per_cls, 33):
+                if img_num_per_cls[label] <= few_th:
                     tail_scores.append(scores_np[idx])
+                    tsne_lab = 2  # Few
+                elif img_num_per_cls[label] <= many_th:
+                    tsne_lab = 1  # Medium
+                else:
+                    tsne_lab = 0  # Many
+                feat_bank.append(feat_np[idx])
+                tsne_label_bank.append(tsne_lab)
 
     # 计算ID准确率
     test_acc = test_acc_meter.avg
@@ -202,14 +409,18 @@ def val_cifar(ood_loader, dout_name, log_file=None):
     in_preds = np.concatenate(pred_list, axis=0)
     many_acc, median_acc, low_acc, _ = shot_acc(in_preds, in_labels, img_num_per_cls, acc_per_cls=True)
 
-    # 收集OOD样本分数
+    # 收集OOD样本分数 + OOD特征
     ood_score_list, sc_labels_list = [], []
     with torch.no_grad():
         for images, sc_labels in ood_loader:
             images, sc_labels = images.cuda(), sc_labels.cuda()
-            logits, scores = get_scores_fn(model, images)
+            logits, scores, feat = get_feature_by_hook(model, images)
             ood_score_list.append(scores.detach().cpu().numpy())
             sc_labels_list.append(sc_labels.detach().cpu().numpy())
+            feat_np = feat.detach().cpu().numpy()
+            for f in feat_np:
+                feat_bank.append(f)
+                tsne_label_bank.append(3)  # OOD标签=3
 
     ood_scores = np.concatenate(ood_score_list, axis=0)
     sc_labels = np.concatenate(sc_labels_list, axis=0)
@@ -219,28 +430,31 @@ def val_cifar(ood_loader, dout_name, log_file=None):
     real_ood_scores = ood_scores[sc_labels < 0]
     real_in_scores = np.concatenate([in_scores, fake_ood_scores], axis=0)
 
-    # 计算OOD检测指标（只保留需要的7个）
+    # 计算OOD检测指标
     auroc, aupr, fpr95 = get_measures(real_ood_scores, real_in_scores)
 
     # 绘制分布图
     plot_ood_distribution(tail_scores, real_ood_scores, save_dir=save_dir, score_name="Energy Score", dout_name=dout_name)
 
-    # 打印该数据集的结果（只包含需要的7个指标）
+    # 绘制t-SNE（内部自动合并Many/Medium/Few为ID红色）
+    feat_arr = np.stack(feat_bank, axis=0)
+    tsne_lab_arr = np.array(tsne_label_bank)
+    plot_tsne(feat_arr, tsne_lab_arr, save_dir, dout_name)
+
+    # 打印该数据集的结果
     result_str = f"\n=== {dout_name} ===\n"
     result_str += f"AUROC: {auroc * 100:.2f}, AUPR: {aupr * 100:.2f}, FPR95: {fpr95 * 100:.2f}\n"
     result_str += f"ACC: {test_acc * 100:.2f}, MANY: {many_acc * 100:.2f}, MEDIUM: {median_acc * 100:.2f}, FEW: {low_acc * 100:.2f}\n"
 
     print(result_str)
-
-    # 将结果写入日志文件
     if log_file:
         with open(log_file, 'a') as f:
             f.write(result_str)
 
     return auroc, aupr, fpr95, test_acc, many_acc, median_acc, low_acc
 
-
-def val_imagenet(log_file=None):
+# val_imagenet
+def val_imagenet(log_file=None, save_dir=None, img_num_per_cls=None):
     model.eval()
     test_acc_meter = AverageMeter()
     score_list = []
@@ -248,10 +462,15 @@ def val_imagenet(log_file=None):
     pred_list = []
     tail_scores = []
 
+    feat_bank = []
+    tsne_label_bank = []
+    many_th = np.percentile(img_num_per_cls, 66)
+    few_th = np.percentile(img_num_per_cls, 33)
+
     with torch.no_grad():
         for images, targets in test_loader:
             images, targets = images.cuda(), targets.cuda()
-            logits, scores = get_scores_fn(model, images)
+            logits, scores, feat = get_feature_by_hook(model, images)
             probs = F.softmax(logits, dim=1)
             pred = logits.data.max(1)[1]
             acc = pred.eq(targets.data).float().mean()
@@ -263,9 +482,17 @@ def val_imagenet(log_file=None):
 
             targets_np = targets.cpu().numpy()
             scores_np = scores.detach().cpu().numpy()
+            feat_np = feat.detach().cpu().numpy()
             for idx, label in enumerate(targets_np):
-                if img_num_per_cls[label] <= np.percentile(img_num_per_cls, 33):
+                if img_num_per_cls[label] <= few_th:
                     tail_scores.append(scores_np[idx])
+                    tsne_lab = 2
+                elif img_num_per_cls[label] <= many_th:
+                    tsne_lab = 1
+                else:
+                    tsne_lab = 0
+                feat_bank.append(feat_np[idx])
+                tsne_label_bank.append(tsne_lab)
 
     test_acc = test_acc_meter.avg
     in_scores = np.concatenate(score_list, axis=0)
@@ -277,24 +504,28 @@ def val_imagenet(log_file=None):
     with torch.no_grad():
         for images, _ in ood_loader:
             images = images.cuda()
-            logits, scores = get_scores_fn(model, images)
+            logits, scores, feat = get_feature_by_hook(model, images)
             ood_score_list.append(scores.detach().cpu().numpy())
+            feat_np = feat.detach().cpu().numpy()
+            for f in feat_np:
+                feat_bank.append(f)
+                tsne_label_bank.append(3)
 
     ood_scores = np.concatenate(ood_score_list, axis=0)
     auroc, aupr, fpr95 = get_measures(ood_scores, in_scores)
 
-    # 只输出需要的7个指标
+    feat_arr = np.stack(feat_bank, axis=0)
+    tsne_lab_arr = np.array(tsne_label_bank)
+    plot_tsne(feat_arr, tsne_lab_arr, save_dir, "imagenet_ood")
+
     result_str = f"AUROC: {auroc * 100:.2f}, AUPR: {aupr * 100:.2f}, FPR95: {fpr95 * 100:.2f}, ACC: {test_acc * 100:.2f}, "
     result_str += f"MANY: {many_acc * 100:.2f}, MEDIUM: {median_acc * 100:.2f}, FEW: {low_acc * 100:.2f}\n"
     print(result_str)
 
-    # 将结果写入日志文件
     if log_file:
-        with torch.no_grad():
+        with open(log_file, 'a') as f:
             f.write(result_str)
-
     return auroc, aupr, fpr95, test_acc, many_acc, median_acc, low_acc
-
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Test a CIFAR Classifier')
@@ -313,7 +544,7 @@ if __name__ == '__main__':
     parser.add_argument('--test_batch_size', '--tb', type=int, default=256)
     parser.add_argument('--metric', default='energy', help='OOD detection metric')
     parser.add_argument('--ckpt_path',
-                        default=r'D:\PyCharmWorkSpace\DNA-main\logs\cifar100-0.01-OOD300000\ResNet18\e514-b128-adam-lr0.001-wd0.0005-cos')
+                        default=r'D:\PyCharmWorkSpace\DNA-main\logs\cifar100-0.01-OOD300000\ResNet18\e601-b128-adam-lr0.001-wd0.0005-cos')
     parser.add_argument('--ckpt', default='latest', choices=['latest', 'epoch'])
     parser.add_argument('--feature_dim', default=512, type=int)
     # 新增：保存结果的文件路径参数
@@ -334,15 +565,6 @@ if __name__ == '__main__':
     # 创建保存目录
     result_dir = os.path.dirname(result_file)
     os.makedirs(result_dir, exist_ok=True)
-
-    # 初始化结果文件
-    # with open(result_file, 'w') as f:
-    #     f.write(f"测试配置:\n")
-    #     f.write(f"数据集: {args.dataset}, 不平衡比例: {args.imbalance_ratio}, 模型: {args.model}, 指标: {args.metric}\n")
-    #     f.write(f"OOD数据集: {args.dout}\n")
-    #     f.write(f"{'=' * 50}\n")
-    #
-    # print(f"结果将保存到: {result_file}")
 
     # 数据预处理
     if args.dataset in ['cifar10', 'cifar100']:
@@ -445,7 +667,7 @@ if __name__ == '__main__':
             print(f'\n加载OOD数据集: {dout}，共{len(ood_set)}张图像')
 
             # 评估并累加指标
-            auroc, aupr, fpr95, acc, many, medium, few = val_cifar(ood_loader, dout, result_file)
+            auroc, aupr, fpr95, acc, many, medium, few = val_cifar(ood_loader, dout, result_file, save_dir, img_num_per_cls)
             all_auroc += auroc
             all_aupr += aupr
             all_fpr95 += fpr95
@@ -470,4 +692,4 @@ if __name__ == '__main__':
 
     elif args.dataset == 'imagenet':
         # 处理imagenet数据集
-        val_imagenet(result_file)
+        val_imagenet(result_file, save_dir, img_num_per_cls)
